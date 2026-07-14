@@ -1,0 +1,17 @@
+# claude-audit configuration
+# Copy this to config.yaml and adjust for your setup.
+# config.yaml is gitignored — never committed.
+
+# Directory where Claude Code writes per-project audit logs
+audit_dir: /home/YOUR_USER/.claude/audit
+
+# A project is considered "active" if its log was modified within this many minutes
+active_threshold_minutes: 10
+
+# Number of characters loaded from the end of each log file on startup
+# 50000 chars ≈ 150-200 commands, showing multiple sessions by default
+default_history_chars: 50000
+
+# How many additional characters to load when pressing PgUp
+# Press Shift+A to load ALL history at once
+history_load_step_chars: 50000
