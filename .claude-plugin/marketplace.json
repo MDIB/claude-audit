@@ -1,0 +1,11 @@
+{
+  "name": "claude-audit",
+  "owner": { "name": "MDIB" },
+  "plugins": [
+    {
+      "name": "session-audit",
+      "source": "./session-audit",
+      "description": "A pane listing the session's audited Bash commands, pretty-printed, with a 'why did you run this?' thread on each"
+    }
+  ]
+}

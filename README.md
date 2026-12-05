@@ -26,6 +26,7 @@ permission.
 [The audit hook](#the-audit-hook) ·
 [The credential clearance guard](#the-credential-clearance-guard) ·
 [The TUI monitor](#the-tui-monitor) ·
+[The session audit pane](#the-session-audit-pane) ·
 [Installation](#installation) ·
 [Configuration](#configuration) ·
 [CLI reference](#guard-ctl-cli-reference) ·
@@ -60,13 +61,14 @@ credential can travel** — files, remotes, secret stores, inline URLs, literal
 headers — no matter whether the instruction came from a skill, a memory, or
 the agent's own history.
 
-`claude-audit` is three pieces:
+`claude-audit` is four pieces:
 
 | Piece | What it is | Where it lives after install |
 |---|---|---|
 | **Audit hook** | `PreToolUse` hook logging every bash command (incl. sub-agents), race-safe via `flock` | `~/.claude/hooks/audit-bash.sh` → logs in `~/.claude/audit/` |
 | **Credential clearance guard** | `PreToolUse` hook on `Bash\|Read\|Grep\|Glob` blocking un-cleared credential use | `~/.claude/hooks/credential-guard.sh` + `~/.claude/guard/` |
 | **TUI monitor** | `textual` terminal UI tailing the audit logs live | `claude-audit` command |
+| **Session audit pane** | Claude Code mod: `/audit` opens this session's commands, pretty-printed, with a "why did you run this?" thread on each | `session-audit/` (install from this repo's marketplace) |
 
 ---
 
@@ -254,6 +256,33 @@ nothing credential-shaped in ~15 ms without ever opening the registry.
 | `r` | back to project selection |
 | `q` | quit |
 | `?` | help |
+
+---
+
+## The session audit pane
+
+The TUI watches every project at once. The **session audit pane** is the opposite view:
+it sits *inside* one Claude Code session, beside the chat, and shows what that session
+ran. Type `/audit`:
+
+- every Bash command of the session, subagents included, newest first, with a mark for
+  how it ended (✓ ok, ✗ error, ⊘ blocked by a hook, ◌ running);
+- each command **pretty-printed and syntax-highlighted**: pipelines one stage per line,
+  `&&` chains split, loop and `if` bodies indented, long argument lists wrapped. The
+  formatter never changes meaning: it was checked against bash's own canonical form over
+  about 155,000 real commands, with zero differences;
+- click a command for its folder, its agent, what Claude wrote just before running it,
+  and its output, then **Why did you run this?**: a tool-less fork of the session's own
+  conversation answers, with follow-ups, in the pane. **New session** opens a separate,
+  full Claude session on the question instead;
+- a **Gaps** filter for commands that are in the transcript but missing from the audit
+  log (or the reverse), which is where an audit trail breaks.
+
+```
+/plugin install session-audit --marketplace MDIB/claude-audit
+```
+
+Full documentation: [`session-audit/README.md`](session-audit/README.md).
 
 ---
 
@@ -457,6 +486,8 @@ with their original key.
 ```bash
 python -m pytest            # TUI + config + parser + guard (pytest wrapper)
 bash tests/test_guard.sh    # 25 hermetic guard fixtures in a temp CLAUDE_GUARD_DIR
+python3 -I session-audit/tests/test_pretty.py   # formatter: layouts + bash equivalence
+(cd session-audit && claude plugin test .)      # the pane, on terminal and desktop surfaces
 ```
 
 The guard fixtures cover: every detection branch, exemptions,
@@ -488,6 +519,10 @@ claude-audit/
     test_guard.sh           # hermetic guard fixtures (temp CLAUDE_GUARD_DIR)
     test_guard.py           # pytest wrapper for the above
     test_config.py  test_parser.py  test_tui.py
+  session-audit/            # Claude Code mod: the /audit pane (see its README)
+    hooks/register.tsx      # pane, /audit command, "why" threads
+    scripts/                # audit_session.py (log + transcript join), bash_pretty.py (formatter)
+  .claude-plugin/marketplace.json  # lets `/plugin install session-audit --marketplace MDIB/claude-audit` work
   config.example.yaml       # committed config template
   config.yaml               # your local config (gitignored)
 ```
