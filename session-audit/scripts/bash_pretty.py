@@ -423,6 +423,8 @@ def pretty(cmd: str, width: int = 72) -> str:
     src = cmd.strip()
     if not src or re.search(r"<<(?!<)", src):
         return src  # heredoc bodies are raw text: never re-lay them out
+    if re.search(r"\$\{[\s|]", src):
+        return src  # bash 5.3 `${ cmd; }` / `${| cmd; }`: a command substitution, not a parameter
     try:
         src = join_continuations(src)
         parts = split_top(src)

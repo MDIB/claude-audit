@@ -36,7 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bash_pretty import pretty  # noqa: E402
 
 HEADER_RE = re.compile(r"^\[(?P<ts>[^\]]+)\] \[sid:(?P<sid>[^\]]+)\] \[dir:(?P<dir>.*)\]$")
-CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# C0/C1 controls (not \n \t) and the bidi overrides that can make drawn text read differently.
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 WHY_MAX = 2400
 OUT_MAX = 1600
 MATCH_WINDOW_S = 300
@@ -79,10 +80,12 @@ def iso(t: float | None) -> str | None:
 def read_audit(audit_dir: Path, sid: str) -> list[dict]:
     """Every entry of this session, from logs in either writer's format.
 
-    agent-audit writes one line per field, newlines escaped as `\\n`. The hook this
-    repository ships (scripts/audit-bash.sh) writes the command raw, so one entry can span
-    many lines. Both are read the same way: an entry runs from its header to the next
-    header (any session's) or the end of the file.
+    Both current writers (agent-audit, and this repository's scripts/audit-bash.sh) put
+    each field on one line, newlines escaped as `\\n`. Logs written by earlier versions
+    of audit-bash.sh hold the command raw, so one entry can span many lines; those are
+    read too: an entry runs from its header to the next header (any session's) or the end
+    of the file. Such a raw log is ambiguous by nature (a command containing a line that
+    looks like a header splits the entry), which is why the writers now escape.
     """
     needle = f"[sid:{sid}]"
     files = sorted(str(p) for p in audit_dir.resolve().glob("*.log"))
@@ -95,7 +98,7 @@ def read_audit(audit_dir: Path, sid: str) -> list[dict]:
         raise RuntimeError(f"grep failed: {r.stderr.decode(errors='replace').strip()[:200]}")
     entries: list[dict] = []
     for path in filter(None, r.stdout.decode(errors="replace").split("\0")):
-        with open(path, errors="replace") as fh:
+        with open(path, errors="replace", newline="") as fh:  # a raw \r stays a \r
             lines = fh.read().split("\n")
         i = 0
         while i < len(lines):
@@ -123,9 +126,9 @@ def parse_entry(body: list[str]) -> dict | None:
         k = next(n for n, line in enumerate(body) if line.startswith("$ "))
     except StopIteration:
         return None
-    if not body or not body[0].startswith("> "):
+    if not body or not body[0].startswith(">"):
         return None
-    description = "\n".join(body[:k])[2:]
+    description = "\n".join(body[:k])[1:].lstrip(" ") or "(no description)"
     command = "\n".join(body[k:])[2:]
     return {"description": description, "logged": command}
 
@@ -300,7 +303,11 @@ def build(sid: str, transcript: Path | None, audit_dir: Path) -> dict:
         for key in {sanitise(c["command"]), c["command"].rstrip("\n")}:
             by_cmd.setdefault(key, []).append(c)
     rows = []
+    seen_keys: dict[tuple, int] = {}
     for n, a in enumerate(audit):
+        key = (a["t"], a["logged"])
+        a["occurrence"] = seen_keys.get(key, 0)
+        seen_keys[key] = a["occurrence"] + 1
         best = None
         for c in by_cmd.get(a["logged"], []):
             if c.get("_claimed"):
@@ -321,8 +328,12 @@ def build(sid: str, transcript: Path | None, audit_dir: Path) -> dict:
         del r["_t"]
         # Text that is only drawn loses terminal control sequences (an output holding
         # ESC ] 52 could otherwise write the clipboard). `command` stays exact for Copy.
-        for k in ("pretty", "description", "why", "earlier", "output"):
-            r[k] = CONTROL_RE.sub("", r[k])
+        for k in ("pretty", "description", "why", "earlier", "output", "dir", "log", "agent"):
+            if r[k]:
+                r[k] = CONTROL_RE.sub("", r[k])
+    for a in agents.values():
+        for k in ("id", "type", "description"):
+            a[k] = CONTROL_RE.sub("", str(a[k]))
     stats = {
         "total": len(rows),
         "audited": sum(1 for r in rows if r["audited"]),
@@ -340,7 +351,9 @@ def make_row(n: int | None, a: dict | None, c: dict | None, results: dict) -> di
     return {
         # Content-derived, so a thread stays on its command after a rewind shifts positions.
         "id": (c or {}).get("toolUseId")
-        or "audit-" + hashlib.sha1(f"{(a or {}).get('t')}|{(a or {}).get('logged')}".encode()).hexdigest()[:12],
+        or "audit-" + hashlib.sha1(
+            f"{(a or {}).get('t')}|{(a or {}).get('occurrence')}|{(a or {}).get('logged')}".encode()
+        ).hexdigest()[:12],
         "toolUseId": (c or {}).get("toolUseId"),
         "at": iso(t),
         "dir": (a or {}).get("dir") or "",

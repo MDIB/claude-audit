@@ -107,6 +107,13 @@ $ git status
 | `>` line | Claude's own natural-language description of the command (from the tool call) |
 | `$` line | the actual command |
 
+Every field stays on one line: newlines, tabs and carriage returns are written as `\n`,
+`\t`, `\r`, and any other control character as `\xNN`. This is a security property,
+not tidiness. The format is line-oriented and readers look for header lines, so a raw
+newline in a command could forge a whole entry, with any session id, or swallow the
+next real one. The escaping is the same as `agent-audit`'s, so logs from both writers
+read the same way.
+
 - Logs live at `~/.claude/audit/<project-name>.log`, one file per project
   (project = the `~/.claude/projects/` slug of the working directory).
 - Writes happen under an exclusive `flock`, so multiple Claude instances (or a

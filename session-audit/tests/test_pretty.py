@@ -65,6 +65,7 @@ CASES += [
     # found by review: `then` after a comment must not be appended into the comment
     ("if true # c\nthen echo x; fi", "if true # c\nthen\n  echo x\nfi"),
     ("for i in 1 2 # c\ndo echo $i; done", "for i in 1 2 # c\ndo\n  echo $i\ndone"),
+    ("if true # c d e\nthen echo x; fi", "if true # c d e\nthen\n  echo x\nfi"),
     # found by review: a continuation inside an operator joins it, as bash does
     ("echo a &\\\n& echo b", "echo a && echo b"),
     ("echo a |\\\n| echo b", "echo a || echo b"),
@@ -77,6 +78,8 @@ UNCHANGED = [
     "true; ; false",                           # bash rejects this; dropping `;` would hide it
     "; ls",
     "a && ; b",
+    "a &&",
+    "echo ${ echo x; }",                       # bash 5.3 command substitution, not a parameter                                    # incomplete: shown as is, never "completed"
     "cat > f <<'EOF'\na; b | c\nEOF",          # heredoc bodies are raw text
     "x=$(cat <<EOF\nhi\nEOF\n)",                # …even inside $( )
     "case $x in a) echo a;; esac",             # case is not laid out

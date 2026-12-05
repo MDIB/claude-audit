@@ -114,6 +114,31 @@ def test_gaps_and_control_characters():
         assert "\x1b" not in rows["d"]["output"] and "\x07" not in rows["d"]["output"]
 
 
+def test_raw_cr_ids_and_drawn_fields():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        sub = tmp / SID / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-a1.jsonl").write_text("")
+        (sub / "agent-a1.meta.json").write_text(json.dumps({"agentType": "x\x1b[2Jy", "description": "z\u202ew"}))
+        log = (
+            # a legacy raw entry whose command holds a carriage return
+            f"[2026-01-01T00:00:01Z] [sid:{SID}] [dir:/srv/\x1b]52;c;aGk=\x07x]\n> cr\n$ echo a\rb\n\n"
+            # the same command twice in the same second, neither in the transcript
+            f"[2026-01-01T00:00:02Z] [sid:{SID}] [dir:/srv]\n> twin\n$ ls\n\n"
+            f"[2026-01-01T00:00:02Z] [sid:{SID}] [dir:/srv]\n> twin\n$ ls\n\n"
+        )
+        tr = [tool_use("t1", "echo a\rb", "2026-01-01T00:00:01.5Z")]
+        out = run(tmp, log, tr)
+        rows = {r["description"]: r for r in out["rows"] if r["description"] != "twin"}
+        assert rows["cr"]["audited"] and rows["cr"]["inTranscript"], rows   # \r kept, so it matches
+        assert "\x1b" not in rows["cr"]["dir"] and "\x07" not in rows["cr"]["dir"]
+        twins = [r["id"] for r in out["rows"] if r["description"] == "twin"]
+        assert len(twins) == 2 and twins[0] != twins[1], twins
+        a = out["agents"]["a1"]
+        assert "\x1b" not in a["type"] and "\u202e" not in a["description"], a
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

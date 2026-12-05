@@ -179,9 +179,14 @@ it ended: `ok`, `error`, `blocked` (a hook or permission denied it), `interrupte
 `PreToolUse:… hook error:`, your own "doesn't want to proceed", auto mode's
 "Permission for this action was denied", and "requires approval" are **blocked**;
 anything else that failed is **error**, so `ssh: Permission denied (publickey)` is an
-error, not a block. Both log formats are read: agent-audit's one-line entries, with newlines escaped
-as `\n`, and the multi-line entries written by the hook this repository ships. An
-entry runs from its header to the next header. The two sources are matched per command: the transcript command, raw or escaped
+error, not a block. Both writers (agent-audit, and the hook this repository ships) put each field on one
+line, with newlines and other control characters escaped as `\n`, `\t`, `\xNN`.
+Logs written by earlier versions of the shipped hook hold multi-line commands raw;
+those are read too, with an entry running from its header to the next header. A raw
+log can be **forged by the agent being audited**: a command or description holding a
+line shaped like a header can cut its own entry short or invent another, with any
+time, folder and session. That is why the hook now escapes. Treat rows from logs
+written before the update with that in mind. The two sources are matched per command: the transcript command, raw or escaped
 the way agent-audit escapes it, must equal the logged one byte for byte, and the
 nearest call in time within five minutes wins.
 
@@ -221,7 +226,8 @@ claude --plugin-dir /path/to/claude-audit/session-audit
 ### Setting
 
 `terminal`, in `/config`: the command that opens a terminal window and runs the
-arguments after it. **New session** uses it. The default is `foot`. Other examples:
+arguments after it. It is split on spaces, with no quoting, so a program whose path
+holds a space needs a wrapper script or a symlink. **New session** uses it. The default is `foot`. Other examples:
 `alacritty -e`, `kitty`, `wezterm start --`, `gnome-terminal --`.
 
 ## Files
