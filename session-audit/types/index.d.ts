@@ -10,6 +10,8 @@ export type AuditRow = {
   command: string
   /** The command laid out for reading (scripts/bash_pretty.py); same meaning as `command`. */
   pretty: string
+  /** True when the row exists only in the audit log, so `command` is the escaped logged text. */
+  asLogged: boolean
   agent: string | null
   background: boolean
   why: string
@@ -42,6 +44,7 @@ export type AuditView = {
 }
 
 export type ThreadTurn = {
+  id: string
   q: string
   a?: string
   state: 'pending' | 'done' | 'failed'

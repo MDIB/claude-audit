@@ -219,6 +219,10 @@ def split_top(s: str) -> list[tuple[str, str]]:
                     i += 2
                     break
             else:
+                if c == "|" and i and s[i - 1] == ">":
+                    buf.append(c)  # `>|` (clobber) is a redirection
+                    i += 1
+                    continue
                 if c == "|":
                     flush("|")
                     i += 1
@@ -239,6 +243,11 @@ def split_top(s: str) -> list[tuple[str, str]]:
     if braces or dbracket:
         raise Bail("unbalanced group")
     flush("")
+    # `a; ; b`, `; b`, `a && ; b`: bash rejects these, and dropping the empty statement
+    # would show a command that parses. Blank lines (empty before a newline) are fine.
+    for text, sep in out:
+        if not text.strip() and sep in (";", "&") + CHAIN_OPS:
+            raise Bail("empty statement")
     return out
 
 
@@ -282,6 +291,87 @@ def words(s: str) -> list[str]:
     return out
 
 
+def join_continuations(s: str) -> str:
+    """Delete every backslash-newline bash deletes: everywhere except inside single quotes,
+    $'…' and comments. Done first, so `&\\⏎&` is seen as the `&&` bash sees."""
+    if "\\\n" not in s:
+        return s
+    out: list[str] = []
+    stack = ["n"]  # n: normal, d: "…", p: $( ) or ( ), e: ${ }
+    i, n = 0, len(s)
+    while i < n:
+        top, c = stack[-1], s[i]
+        if c == "\\":
+            if s.startswith("\\\n", i):
+                i += 2  # bash removes it
+                continue
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if top == "d":
+            if c == '"':
+                stack.pop()
+            elif s.startswith("$(", i):
+                stack.append("p")
+                out.append("$(")
+                i += 2
+                continue
+            elif s.startswith("${", i):
+                stack.append("e")
+                out.append("${")
+                i += 2
+                continue
+            elif c == "`":
+                raise Bail("backtick with continuation")
+            out.append(c)
+            i += 1
+            continue
+        # normal, paren or ${ } context
+        if c == "'":
+            j = _skip_sq(s, i)
+            out.append(s[i:j])
+            i = j
+            continue
+        if s.startswith("$'", i):
+            j = _skip_ansi(s, i)
+            if "\\\n" in s[i:j]:
+                raise Bail("continuation inside $'")
+            out.append(s[i:j])
+            i = j
+            continue
+        if c == "#" and top != "e" and _word_start(s, i):
+            j = s.find("\n", i)
+            j = n if j < 0 else j
+            out.append(s[i:j])  # a comment keeps its backslashes
+            i = j
+            continue
+        if c == "`":
+            raise Bail("backtick with continuation")
+        if c == '"':
+            stack.append("d")
+        elif s.startswith("$(", i) or s.startswith("<(", i) or s.startswith(">(", i):
+            stack.append("p")
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        elif c == "(":
+            stack.append("p")
+        elif c == ")" and top == "p":
+            stack.pop()
+        elif s.startswith("${", i):
+            stack.append("e")
+            out.append("${")
+            i += 2
+            continue
+        elif c == "}" and top == "e":
+            stack.pop()
+        out.append(c)
+        i += 1
+    if stack != ["n"]:
+        raise Bail("unbalanced while joining continuations")
+    return "".join(out)
+
+
 # ── layout ──────────────────────────────────────────────────────────────────
 
 def _wrap(stmt: str, indent: str, width: int, tail: str) -> list[str]:
@@ -318,6 +408,8 @@ def _chains(parts: list[tuple[str, str]]) -> list[tuple[list[tuple[str, str]], s
     chains = []
     cur: list[tuple[str, str]] = []
     for text, sep in parts:
+        if not text.strip() and sep == "\n" and cur:
+            continue  # `a &&⏎ b`: the newline only continues the chain
         cur.append((text.strip(), sep))
         if sep not in CHAIN_OPS:
             chains.append((cur, sep))
@@ -332,6 +424,7 @@ def pretty(cmd: str, width: int = 72) -> str:
     if not src or re.search(r"<<(?!<)", src):
         return src  # heredoc bodies are raw text: never re-lay them out
     try:
+        src = join_continuations(src)
         parts = split_top(src)
         chains = _chains(parts)
         return "\n".join(_layout(chains, width)).rstrip()
@@ -355,10 +448,12 @@ def _layout(chains, width: int) -> list[str]:
         if first in OPENERS:
             # `then` / `do` go on the line of the condition: `if x; then`
             rest = head[len(first):].strip()
-            if lines:
+            prev = words(lines[-1].strip()) if lines else []
+            if prev and not prev[-1].startswith("#"):
                 lines[-1] += "; " + first
             else:
-                lines.append(first)
+                # The line ends in a comment: `; then` would land inside it.
+                lines.append(INDENT * depth + first)
             depth += 1
             if not rest:
                 if len(chain) == 1:

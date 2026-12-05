@@ -2,8 +2,14 @@
 """check_pretty.py — prove bash_pretty changes layout only, never meaning.
 
     firejail --quiet --noprofile --read-only=/ --read-only=/home --read-only=/var \
-             --read-only=/run/user --net=none --private-tmp --private-dev \
+             --blacklist=/run/user --net=none --private-tmp --private-dev \
+             --caps.drop=all --seccomp --nonewprivs \
       python3 -I scripts/check_pretty.py [AUDIT_DIR]
+
+It refuses to run outside firejail. Defining a function runs nothing, but a logged command
+can close the function's brace and escape, and then it does run. The sandbox above makes
+the filesystem read-only, cuts the network, and hides /run/user, where the ssh-agent,
+gpg-agent and D-Bus sockets live (a read-only mount does not stop connect()).
 
 For every command in the audit logs: wrap the original and the formatted text each in
 a function body and ask bash for `declare -f`, its own canonical form (comments and
@@ -11,13 +17,21 @@ layout gone, structure kept). The two must be identical. A function body is only
 *defined*, never run; the sandbox is there in case a logged command closes the brace
 and escapes. Prints mismatches and a summary; exit 1 on any mismatch.
 """
+import os
 import re
+import secrets
+import signal
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bash_pretty import pretty  # noqa: E402
+
+if os.environ.get("container") != "firejail" and "--no-sandbox" not in sys.argv:
+    sys.exit("check_pretty: run this inside firejail (see the top of this file), or pass "
+             "--no-sandbox if you have sandboxed it some other way")
+sys.argv = [a for a in sys.argv if a != "--no-sandbox"]
 
 audit = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / ".claude" / "audit")
 
@@ -27,10 +41,28 @@ def unescape(s):
                   lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m.group(1)) or chr(int(m.group(1)[1:], 16)), s)
 
 
+def bash(script):
+    """bash -c in its own process group, so a timeout kills whatever it started too."""
+    p = subprocess.Popen(["bash", "--noprofile", "--norc", "-c", script], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True,
+                         errors="replace", start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        return 1, ""
+    return p.returncode, out
+
+
 def canon(body):
-    r = subprocess.run(["bash", "--noprofile", "--norc", "-c", f"f() {{\n{body}\n}}\ndeclare -f f"],
-                       capture_output=True, text=True, timeout=5, errors="replace")
-    return r.stdout if r.returncode == 0 and r.stdout.startswith("f ()") else None
+    # A fresh random name per call: a logged command that closes the brace and escapes
+    # cannot know it, so it cannot print a forged `declare -f` for the function we read.
+    name = "f_" + secrets.token_hex(8)
+    rc, out = bash(f"{name}() {{\n{body}\n}}\ndeclare -f {name}")
+    if rc != 0 or not out.startswith(f"{name} ()"):
+        return None
+    return out[len(name):]
 
 
 cmds = set()
@@ -42,7 +74,6 @@ for f in audit.glob("*.log"):
                 cmds.add(c)
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 
 
 def judge(c):
@@ -62,6 +93,7 @@ with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         if kind == "bad":
             print("MISMATCH\n--- original\n" + c + "\n--- pretty\n" + p + "\n")
 same, changed, skipped, bad = counts["same"], counts["changed"], counts["skipped"], counts["bad"]
-print(f"{len(cmds)} commands: {changed} reformatted and equivalent, {same} unchanged, "
-      f"{skipped} original unparseable, {bad} MISMATCHES")
+print(f"{len(cmds)} commands: {changed} reformatted and proven equivalent, {same} left unchanged "
+      f"(nothing to prove), {skipped} not compared (the original is not a valid function body), "
+      f"{bad} MISMATCHES")
 sys.exit(1 if bad else 0)

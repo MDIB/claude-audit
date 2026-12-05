@@ -3,6 +3,9 @@
 
     python3 -I audit_session.py --sid <session-id> --transcript <path.jsonl> [--audit-dir DIR]
 
+The audit directory defaults to $PI_AUDIT_DIR, else ~/.claude/audit: the same variable the
+audit writer (agent-audit) reads, so both agree when it is moved.
+
 Prints one JSON object on stdout:
 
     {"sid": ..., "rows": [Row, ...], "stats": {...}, "agents": {...}}
@@ -19,6 +22,7 @@ Read-only. Python stdlib only. Run with -I so nothing on the cwd's path is impor
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -31,7 +35,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bash_pretty import pretty  # noqa: E402
 
-HEADER_RE = re.compile(r"^\[(?P<ts>[^\]]+)\] \[sid:(?P<sid>[^\]]+)\] \[dir:(?P<dir>[^\]]*)\]$")
+HEADER_RE = re.compile(r"^\[(?P<ts>[^\]]+)\] \[sid:(?P<sid>[^\]]+)\] \[dir:(?P<dir>.*)\]$")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 WHY_MAX = 2400
 OUT_MAX = 1600
 MATCH_WINDOW_S = 300
@@ -54,15 +59,6 @@ def sanitise(raw: str) -> str:
     return "".join(out)
 
 
-def unescape(logged: str) -> str:
-    """Best-effort reverse of sanitise, for display of audit-only rows."""
-    return re.sub(
-        r"\\(n|t|r|x[0-9a-f]{2})",
-        lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m.group(1)) or chr(int(m.group(1)[1:], 16)),
-        logged,
-    )
-
-
 def parse_ts(s: str | None) -> float | None:
     if not s:
         return None
@@ -81,61 +77,57 @@ def iso(t: float | None) -> str | None:
 # ── audit log ────────────────────────────────────────────────────────────────
 
 def read_audit(audit_dir: Path, sid: str) -> list[dict]:
-    """grep is ~50x faster than Python over a few hundred MB of logs; fall back if absent."""
+    """Every entry of this session, from logs in either writer's format.
+
+    agent-audit writes one line per field, newlines escaped as `\\n`. The hook this
+    repository ships (scripts/audit-bash.sh) writes the command raw, so one entry can span
+    many lines. Both are read the same way: an entry runs from its header to the next
+    header (any session's) or the end of the file.
+    """
     needle = f"[sid:{sid}]"
-    files = sorted(str(p) for p in audit_dir.glob("*.log"))
+    files = sorted(str(p) for p in audit_dir.resolve().glob("*.log"))
     if not files:
         return []
-    text = ""
-    try:
-        r = subprocess.run(
-            ["grep", "-F", "-A2", "--no-group-separator", "-H", "--", needle, *files],
-            capture_output=True, text=True, errors="replace", timeout=20,
-        )
-        text = r.stdout
-        prefixed = True
-    except (OSError, subprocess.TimeoutExpired):
-        prefixed = False
-        chunks = []
-        for f in files:
-            try:
-                lines = Path(f).read_text(errors="replace").splitlines()
-            except OSError:
-                continue
-            for i, line in enumerate(lines):
-                if needle in line:
-                    chunks.extend(f"{f}:{l}" for l in lines[i:i + 3])
-        text = "\n".join(chunks)
-        prefixed = True
-
+    # grep only narrows down which files to read; -Z so a path may hold any character.
+    r = subprocess.run(["grep", "-l", "-Z", "-F", "--", needle, *files],
+                       capture_output=True, timeout=20)
+    if r.returncode > 1:  # 0 found, 1 none found, 2 error
+        raise RuntimeError(f"grep failed: {r.stderr.decode(errors='replace').strip()[:200]}")
     entries: list[dict] = []
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        path, body = split_grep_line(lines[i]) if prefixed else ("", lines[i])
-        m = HEADER_RE.match(body)
-        if m and m.group("sid") == sid and i + 2 < len(lines):
-            _, desc = split_grep_line(lines[i + 1])
-            _, cmd = split_grep_line(lines[i + 2])
-            if desc.startswith("> ") and cmd.startswith("$ "):
-                entries.append({
-                    "t": parse_ts(m.group("ts")),
-                    "dir": m.group("dir"),
-                    "description": desc[2:],
-                    "logged": cmd[2:],
-                    "log": Path(path).stem,
-                })
-                i += 3
+    for path in filter(None, r.stdout.decode(errors="replace").split("\0")):
+        with open(path, errors="replace") as fh:
+            lines = fh.read().split("\n")
+        i = 0
+        while i < len(lines):
+            m = HEADER_RE.match(lines[i])
+            if not m or m.group("sid") != sid:
+                i += 1
                 continue
-        i += 1
+            j = i + 1
+            while j < len(lines) and not HEADER_RE.match(lines[j]):
+                j += 1
+            entry = parse_entry(lines[i + 1:j])
+            if entry:
+                entry.update(t=parse_ts(m.group("ts")), dir=m.group("dir"), log=Path(path).stem)
+                entries.append(entry)
+            i = j
     entries.sort(key=lambda e: e["t"] or 0)
     return entries
 
 
-def split_grep_line(line: str) -> tuple[str, str]:
-    """grep -H prints `path:line` for matches and `path-line` for context lines."""
-    m = re.match(r"^(/[^:\n]*?\.log)[:-](.*)$", line)
-    return (m.group(1), m.group(2)) if m else ("", line)
+def parse_entry(body: list[str]) -> dict | None:
+    """`> description` (maybe several lines), then `$ command` (maybe several lines)."""
+    while body and body[-1] == "":
+        body = body[:-1]  # the blank line that ends an entry
+    try:
+        k = next(n for n, line in enumerate(body) if line.startswith("$ "))
+    except StopIteration:
+        return None
+    if not body or not body[0].startswith("> "):
+        return None
+    description = "\n".join(body[:k])[2:]
+    command = "\n".join(body[k:])[2:]
+    return {"description": description, "logged": command}
 
 
 # ── transcript ───────────────────────────────────────────────────────────────
@@ -171,6 +163,8 @@ def read_transcript(path: Path, agent: str | None) -> tuple[list[dict], dict[str
             try:
                 d = json.loads(line)
             except ValueError:
+                continue
+            if not isinstance(d, dict) or not isinstance(d.get("message", {}), (dict, type(None))):
                 continue
             typ = d.get("type")
             if typ not in ("assistant", "user"):
@@ -256,15 +250,28 @@ def read_agents(transcript: Path) -> tuple[dict[str, dict], list[tuple[Path, str
 
 # ── join ─────────────────────────────────────────────────────────────────────
 
+# Exact prefixes the engine writes; anything else is the command's own failure. Matching on
+# words like "permission" would misfile `ssh: Permission denied (publickey)` as a block.
+BLOCKED_RE = re.compile(
+    r"^(Error: )?("
+    r"PreToolUse:\w+ hook error:"                       # a settings hook denied it
+    r"|The user doesn't want to proceed with this tool use"  # the person said no
+    r"|Permission for this action was denied"           # auto mode's classifier
+    r"|This command requires approval"                  # denied where nobody could be asked
+    r")"
+)
+INTERRUPTED_RE = re.compile(r"^(Error: )?(<error>)?(Command was aborted|\[Request interrupted)")
+
+
 def status_of(res: dict | None) -> str:
     if res is None:
         return "pending"
     if not res["isError"]:
         return "ok"
-    head = res["text"][:400].lower()
-    if re.search(r"pretooluse|hook|denied|blocked|permission", head):
+    head = res["text"].lstrip()[:200]
+    if BLOCKED_RE.match(head):
         return "blocked"
-    if "interrupted" in head:
+    if INTERRUPTED_RE.match(head):
         return "interrupted"
     return "error"
 
@@ -289,7 +296,9 @@ def build(sid: str, transcript: Path | None, audit_dir: Path) -> dict:
     # command is byte-identical after agent-audit's escaping.
     by_cmd: dict[str, list[dict]] = {}
     for c in calls:
-        by_cmd.setdefault(sanitise(c["command"]), []).append(c)
+        # agent-audit escapes control characters; the shipped hook writes them raw.
+        for key in {sanitise(c["command"]), c["command"].rstrip("\n")}:
+            by_cmd.setdefault(key, []).append(c)
     rows = []
     for n, a in enumerate(audit):
         best = None
@@ -310,11 +319,15 @@ def build(sid: str, transcript: Path | None, audit_dir: Path) -> dict:
     rows.sort(key=lambda r: r["_t"], reverse=True)
     for r in rows:
         del r["_t"]
+        # Text that is only drawn loses terminal control sequences (an output holding
+        # ESC ] 52 could otherwise write the clipboard). `command` stays exact for Copy.
+        for k in ("pretty", "description", "why", "earlier", "output"):
+            r[k] = CONTROL_RE.sub("", r[k])
     stats = {
         "total": len(rows),
         "audited": sum(1 for r in rows if r["audited"]),
         "unaudited": sum(1 for r in rows if not r["audited"]),
-        "errors": sum(1 for r in rows if r["status"] in ("error", "blocked")),
+        "errors": sum(1 for r in rows if r["status"] in ("error", "blocked", "interrupted")),
         "agents": len({r["agent"] for r in rows if r["agent"]}),
     }
     return {"sid": sid, "rows": rows, "stats": stats, "agents": agents}
@@ -325,14 +338,20 @@ def make_row(n: int | None, a: dict | None, c: dict | None, results: dict) -> di
     out = (res or {}).get("text", "")
     t = (a or {}).get("t") or (c or {}).get("t") or 0
     return {
-        "id": (c or {}).get("toolUseId") or f"audit-{n}",
+        # Content-derived, so a thread stays on its command after a rewind shifts positions.
+        "id": (c or {}).get("toolUseId")
+        or "audit-" + hashlib.sha1(f"{(a or {}).get('t')}|{(a or {}).get('logged')}".encode()).hexdigest()[:12],
         "toolUseId": (c or {}).get("toolUseId"),
         "at": iso(t),
         "dir": (a or {}).get("dir") or "",
         "log": (a or {}).get("log"),
         "description": (a or {}).get("description") or (c or {}).get("description") or "(no description)",
-        "command": c["command"] if c else unescape(a["logged"] if a else ""),
-        "pretty": pretty(c["command"] if c else unescape(a["logged"] if a else "")),
+        # A row only in the audit log is shown exactly as logged: the writer escapes newlines
+        # as \n but leaves a literal backslash alone, so un-escaping could show a command
+        # that never ran. Such rows are not reformatted either.
+        "command": c["command"] if c else (a["logged"] if a else ""),
+        "pretty": pretty(c["command"]) if c else (a["logged"] if a else ""),
+        "asLogged": c is None,
         "agent": (c or {}).get("agent"),
         "background": bool((c or {}).get("background")),
         "why": (c or {}).get("why") or "",
@@ -355,7 +374,11 @@ def main() -> int:
     if not re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", args.sid):
         print(json.dumps({"error": "bad session id"}))
         return 2
-    data = build(args.sid, Path(args.transcript) if args.transcript else None, Path(args.audit_dir).expanduser())
+    try:
+        data = build(args.sid, Path(args.transcript) if args.transcript else None, Path(args.audit_dir).expanduser())
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"[:300]}))
+        return 1
     json.dump(data, sys.stdout, ensure_ascii=False)
     return 0
 

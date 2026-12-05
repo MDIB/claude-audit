@@ -266,11 +266,12 @@ it sits *inside* one Claude Code session, beside the chat, and shows what that s
 ran. Type `/audit`:
 
 - every Bash command of the session, subagents included, newest first, with a mark for
-  how it ended (✓ ok, ✗ error, ⊘ blocked by a hook, ◌ running);
+  how it ended (✓ ok, ✗ error, ⊘ blocked by a hook, the classifier or you, ◌ running);
 - each command **pretty-printed and syntax-highlighted**: pipelines one stage per line,
   `&&` chains split, loop and `if` bodies indented, long argument lists wrapped. The
-  formatter never changes meaning: it was checked against bash's own canonical form over
-  about 155,000 real commands, with zero differences;
+  formatter is built to change layout only, and is checked against bash itself: over
+  155,696 real commands it reformatted 119,063, and bash's own canonical form found
+  every one equivalent to the original (the rest were left as they were);
 - click a command for its folder, its agent, what Claude wrote just before running it,
   and its output, then **Why did you run this?**: a tool-less fork of the session's own
   conversation answers, with follow-ups, in the pane. **New session** opens a separate,

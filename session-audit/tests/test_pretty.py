@@ -52,7 +52,31 @@ CASES = [
      "    --exclude '*.log' /srv/source/directory/ /srv/destination/directory/"),
 ]
 
+CASES += [
+    # a newline after && only continues the chain
+    ("a &&\n  b", "a && b"),
+    # blank lines between statements are dropped
+    ("a\n\nb", "a\nb"),
+]
+
+CASES += [
+    # found by review: `>|` is the clobber redirect, not a pipe
+    ("echo x >| f; echo y", "echo x >| f\necho y"),
+    # found by review: `then` after a comment must not be appended into the comment
+    ("if true # c\nthen echo x; fi", "if true # c\nthen\n  echo x\nfi"),
+    ("for i in 1 2 # c\ndo echo $i; done", "for i in 1 2 # c\ndo\n  echo $i\ndone"),
+    # found by review: a continuation inside an operator joins it, as bash does
+    ("echo a &\\\n& echo b", "echo a && echo b"),
+    ("echo a |\\\n| echo b", "echo a || echo b"),
+    # continuations: removed in double quotes, kept in single quotes
+    ('echo "a\\\nb" | cat', 'echo "ab" | cat'),
+    ("echo 'a\\\nb' | cat", "echo 'a\\\nb' | cat"),
+]
+
 UNCHANGED = [
+    "true; ; false",                           # bash rejects this; dropping `;` would hide it
+    "; ls",
+    "a && ; b",
     "cat > f <<'EOF'\na; b | c\nEOF",          # heredoc bodies are raw text
     "x=$(cat <<EOF\nhi\nEOF\n)",                # …even inside $( )
     "case $x in a) echo a;; esac",             # case is not laid out

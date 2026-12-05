@@ -10,6 +10,7 @@ const ROWS = [
     description: 'Read the audit hook',
     command: 'cat hooks/audit-bash.sh',
     pretty: 'cat hooks/audit-bash.sh',
+    asLogged: false,
     agent: null,
     background: false,
     why: 'I will start by finding how the audit works.',
@@ -29,6 +30,7 @@ const ROWS = [
     description: 'Probe the endpoint',
     command: 'curl -s http://example.invalid',
     pretty: 'curl -s http://example.invalid',
+    asLogged: false,
     agent: 'a1',
     background: false,
     why: '',
@@ -72,6 +74,9 @@ function engine(on: any, forked: string[], fork = true) {
   }))
   on('store.get', () => ({ value: undefined }))
   on('store.set', () => ({ value: undefined }))
+  on('store.delete', () => ({ value: undefined }))
+  on('session.model', () => ({ value: 'claude-test' }))
+  on('ui.panes', () => ({ value: [] }))
   if (fork)
     on('model.fork', (_: any, e: any) => {
       forked.push(e.prompt)
@@ -124,5 +129,22 @@ test('a fresh resume with nothing to fork answers from the record', async ($, on
   await ui.press({ key: 'toolu_1' })
   await ui.press({ key: 'why-toolu_1' })
   expect((await ui.find({ type: 'Text', text: /record only/ }))?.text).toContain('record only')
+  await ui.unmount()
+})
+
+test('a request that throws ends as a failed turn, never stuck pending', async ($, on) => {
+  engine(on, [], false)
+  on('model.fork', () => {
+    throw new Error('network down')
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'audit', args: '' } as any)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'toolu_2' })
+  await ui.press({ key: 'why-toolu_2' })
+  expect((await ui.find({ type: 'Text', text: /no answer/ }))?.text).toContain('no answer')
+  expect(await ui.find({ type: 'Text', text: /Thinking it over/ })).toBeFalsy()
+  // the Why button is back, so the person can ask again
+  expect(await ui.find({ key: 'why-toolu_2' })).toBeTruthy()
   await ui.unmount()
 })
