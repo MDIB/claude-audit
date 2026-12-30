@@ -1,0 +1,15 @@
+{
+  "name": "session-audit",
+  "version": "0.2.0",
+  "description": "A pane listing this session's audited Bash commands, pretty-printed, with a 'why did you run this?' thread on each",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "terminal": {
+      "type": "string",
+      "title": "Terminal for new sessions",
+      "description": "Command that opens a terminal window running the arguments after it (foot, 'alacritty -e', 'kitty', 'wezterm start --'). Used by 'New session'.",
+      "default": "foot"
+    }
+  },
+  "license": "MIT"
+}
